@@ -27,6 +27,20 @@ def load_raw_fremtpl2(raw_dir: Path = RAW_DIR) -> tuple[pd.DataFrame, pd.DataFra
     return freq, sev
 
 
+def reconcile_claims(freq: pd.DataFrame, sev: pd.DataFrame) -> dict[str, float]:
+    """Count the claims that cannot be matched between the two raw tables."""
+    has_amount = freq["IDpol"].astype(np.int64).isin(sev["IDpol"].astype(np.int64))
+    in_freq = sev["IDpol"].astype(np.int64).isin(freq["IDpol"].astype(np.int64))
+    total = float(freq["ClaimNb"].sum())
+    dropped = float(freq.loc[~has_amount, "ClaimNb"].sum())
+    return {
+        "claims_total": total,
+        "claims_without_amount": dropped,
+        "share_without_amount": dropped / total if total > 0 else 0.0,
+        "sev_rows_without_policy": int((~in_freq).sum()),
+    }
+
+
 def prepare_fremtpl2(
     freq: pd.DataFrame,
     sev: pd.DataFrame,
@@ -53,9 +67,12 @@ def prepare_fremtpl2(
     df["Exposure"] = df["Exposure"].clip(upper=max_exposure).astype(float)
     df["ClaimNb"] = df["ClaimNb"].clip(lower=0, upper=max_claim_nb).astype(float)
 
+    # Claims with no recorded amount are treated as zero-cost and leave the
+    # frequency target too; reconcile_claims() reports how many there are.
     df.loc[df["ClaimAmount"] == 0, "ClaimNb"] = 0.0
     df.loc[df["ClaimNb"] == 0, "ClaimAmount"] = 0.0
 
+    df["ClaimAmountUncapped"] = df["ClaimAmount"]
     if max_claim_amount is not None:
         df["ClaimAmount"] = df["ClaimAmount"].clip(upper=max_claim_amount)
 
@@ -83,6 +100,12 @@ def split_data(
         stratify=stratify_flag,
     )
     return train_df.reset_index(drop=True), test_df.reset_index(drop=True)
+
+
+def large_loss_loading(df: pd.DataFrame) -> float:
+    """Factor that restores the cost removed by the per-policy cap. Use training data only."""
+    capped = float(df["ClaimAmount"].sum())
+    return float(df["ClaimAmountUncapped"].sum()) / capped if capped > 0 else 1.0
 
 
 def get_severity_subset(df: pd.DataFrame) -> pd.DataFrame:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -54,7 +56,11 @@ def evaluate_predictions(
     family: str = "poisson",
 ) -> dict[str, float]:
     y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.clip(np.asarray(y_pred, dtype=float), 1e-9, None)
+    y_pred = np.asarray(y_pred, dtype=float)
+    n_invalid = int(np.sum(y_pred <= 0))
+    if n_invalid:
+        warnings.warn(f"{n_invalid} non-positive predictions were clipped to 1e-9.", stacklevel=2)
+    y_pred = np.clip(y_pred, 1e-9, None)
     exposure = np.asarray(exposure, dtype=float)
 
     if family == "poisson":
@@ -74,6 +80,59 @@ def evaluate_predictions(
         "normalized_gini": normalized_gini(y_true, y_pred, exposure),
         "ae_ratio": ae_ratio,
     }
+
+
+def bootstrap_gini(
+    y_true: np.ndarray,
+    preds: dict[str, np.ndarray],
+    exposure: np.ndarray,
+    baseline: str,
+    n_boot: int = 500,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """95% intervals for normalized Gini and for its difference from a baseline.
+
+    Policies are resampled jointly for all models, so the differences are paired.
+    The models are not refitted: training variability is not included.
+    """
+    y_true = np.asarray(y_true, dtype=float)
+    exposure = np.asarray(exposure, dtype=float)
+    rng = np.random.default_rng(random_state)
+    n = len(y_true)
+
+    def sort_by(score: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        order = np.argsort(score)
+        return order, y_true[order] * exposure[order], exposure[order]
+
+    def gini(sorted_data: tuple[np.ndarray, np.ndarray, np.ndarray], counts: np.ndarray) -> float:
+        order, cost, exp = sorted_data
+        c = counts[order]
+        cum_exp = np.insert(np.cumsum(exp * c), 0, 0.0)
+        cum_cost = np.insert(np.cumsum(cost * c), 0, 0.0)
+        return 1.0 - 2.0 * float(np.trapezoid(cum_cost, cum_exp)) / (cum_exp[-1] * cum_cost[-1])
+
+    oracle = sort_by(y_true)
+    by_model = {name: sort_by(np.asarray(p, dtype=float)) for name, p in preds.items()}
+    draws = {name: np.empty(n_boot) for name in preds}
+    for b in range(n_boot):
+        counts = np.bincount(rng.integers(0, n, n), minlength=n)
+        g_oracle = gini(oracle, counts)
+        for name, data in by_model.items():
+            draws[name][b] = gini(data, counts) / g_oracle
+
+    rows = []
+    for name in preds:
+        low, high = np.percentile(draws[name], [2.5, 97.5])
+        d_low, d_high = np.percentile(draws[name] - draws[baseline], [2.5, 97.5])
+        rows.append({
+            "model": name,
+            "gini": normalized_gini(y_true, preds[name], exposure),
+            "ci_low": low,
+            "ci_high": high,
+            "diff_low": d_low,
+            "diff_high": d_high,
+        })
+    return pd.DataFrame(rows)
 
 
 def double_lift_table(
@@ -110,6 +169,7 @@ def plot_double_lift(
     name_a: str = "GLM",
     name_b: str = "EBM",
     save_path: str | None = None,
+    ylabel: str = "Exposure-weighted claim frequency",
 ) -> plt.Figure:
     fig, ax = plt.subplots(figsize=(9, 4.8))
     x = lift_df["bin"]
@@ -118,7 +178,7 @@ def plot_double_lift(
     ax.plot(x, lift_df["model_b"], marker="^", linestyle="-", color="#d93025", label=name_b)
     ax.set_xticks(x)
     ax.set_xlabel(f"Decile sorted by ({name_b} / {name_a})")
-    ax.set_ylabel("Weighted Average Claim Rate / Cost")
+    ax.set_ylabel(ylabel)
     ax.set_title(f"Double Lift Chart: {name_b} vs {name_a}")
     ax.legend()
     ax.grid(alpha=0.3)

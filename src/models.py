@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import GammaRegressor, PoissonRegressor
+from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, SplineTransformer, StandardScaler
+
+# Grid searched by cross-validation for the Elastic Net GLMs.
+EN_L1_RATIOS = [0.1, 0.5, 1.0]
+EN_ALPHAS = np.logspace(-1, -6, 11)
 
 
 @dataclass
@@ -29,7 +36,7 @@ def build_preprocessor(numeric_cols: list[str], categorical_cols: list[str]) -> 
     ])
     cat_pipe = Pipeline([
         ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ("ohe", OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False)),
     ])
     return ColumnTransformer([
         ("num", num_pipe, numeric_cols),
@@ -39,9 +46,10 @@ def build_preprocessor(numeric_cols: list[str], categorical_cols: list[str]) -> 
 
 def _try_import_glum():
     try:
-        from glum import GeneralizedLinearRegressor
-        return GeneralizedLinearRegressor
+        from glum import GeneralizedLinearRegressorCV
+        return GeneralizedLinearRegressorCV
     except ImportError:
+        warnings.warn("glum is not installed: Elastic Net falls back to ridge GLMs.", stacklevel=3)
         return None
 
 
@@ -50,6 +58,7 @@ def _try_import_ebm():
         from interpret.glassbox import ExplainableBoostingRegressor
         return ExplainableBoostingRegressor
     except ImportError:
+        warnings.warn("interpret is not installed: EBM falls back to gradient boosting.", stacklevel=3)
         return None
 
 
@@ -71,16 +80,26 @@ def fit_pricing_models(
     w_sev = sev_train_df["ClaimNb"].to_numpy(dtype=float)
 
     # Baseline GLMs (very small alpha for numerical stability)
-    freq_glm = PoissonRegressor(alpha=1e-6, max_iter=2000, tol=1e-6).fit(X_train_proc, y_freq, sample_weight=w_freq)
-    sev_glm = GammaRegressor(alpha=1e-6, max_iter=2000, tol=1e-6).fit(X_sev_proc, y_sev, sample_weight=w_sev)
+    freq_glm = PoissonRegressor(alpha=1e-6, solver="newton-cholesky").fit(
+        X_train_proc, y_freq, sample_weight=w_freq
+    )
+    sev_glm = GammaRegressor(alpha=1e-6, solver="newton-cholesky").fit(
+        X_sev_proc, y_sev, sample_weight=w_sev
+    )
 
-    # Elastic Net GLMs via glum if available, else regularized sklearn fallback
+    # Elastic Net GLMs (penalty chosen by 5-fold CV on training data) via glum if available, else regularized sklearn fallback
     GLR = _try_import_glum()
     if GLR is not None:
-        freq_en = GLR(family="poisson", l1_ratio=0.5, alpha=1e-3, max_iter=500).fit(
+        en_params = {
+            "l1_ratio": EN_L1_RATIOS,
+            "alphas": EN_ALPHAS,
+            "cv": KFold(5, shuffle=True, random_state=random_state),
+            "max_iter": 500,
+        }
+        freq_en = GLR(family="poisson", **en_params).fit(
             X_train_proc, y_freq, sample_weight=w_freq
         )
-        sev_en = GLR(family="gamma", l1_ratio=0.5, alpha=1e-3, max_iter=500).fit(
+        sev_en = GLR(family="gamma", **en_params).fit(
             X_sev_proc, y_sev, sample_weight=w_sev
         )
     else:
@@ -91,10 +110,11 @@ def fit_pricing_models(
     EBM = _try_import_ebm()
     feature_cols = numeric_cols + categorical_cols
     if EBM is not None:
-        freq_ebm = EBM(interactions=3, random_state=random_state).fit(
+        # Deviance objectives use a log link, so predictions are always positive.
+        freq_ebm = EBM(objective="poisson_deviance", interactions=3, random_state=random_state).fit(
             train_df[feature_cols], y_freq, sample_weight=w_freq
         )
-        sev_ebm = EBM(interactions=3, random_state=random_state).fit(
+        sev_ebm = EBM(objective="gamma_deviance", interactions=3, random_state=random_state).fit(
             sev_train_df[feature_cols], y_sev, sample_weight=w_sev
         )
     else:
@@ -102,7 +122,7 @@ def fit_pricing_models(
         freq_ebm = HistGradientBoostingRegressor(loss="poisson", random_state=random_state).fit(
             X_train_proc, y_freq, sample_weight=w_freq
         )
-        sev_ebm = HistGradientBoostingRegressor(loss="squared_error", random_state=random_state).fit(
+        sev_ebm = HistGradientBoostingRegressor(loss="gamma", random_state=random_state).fit(
             X_sev_proc, y_sev, sample_weight=w_sev
         )
 
