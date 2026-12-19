@@ -71,8 +71,8 @@ def fit_pricing_models(
     w_sev = sev_train_df["ClaimNb"].to_numpy(dtype=float)
 
     # Baseline GLMs (very small alpha for numerical stability)
-    freq_glm = PoissonRegressor(alpha=1e-6, max_iter=500).fit(X_train_proc, y_freq, sample_weight=w_freq)
-    sev_glm = GammaRegressor(alpha=1e-6, max_iter=500).fit(X_sev_proc, y_sev, sample_weight=w_sev)
+    freq_glm = PoissonRegressor(alpha=1e-6, max_iter=2000, tol=1e-6).fit(X_train_proc, y_freq, sample_weight=w_freq)
+    sev_glm = GammaRegressor(alpha=1e-6, max_iter=2000, tol=1e-6).fit(X_sev_proc, y_sev, sample_weight=w_sev)
 
     # Elastic Net GLMs via glum if available, else regularized sklearn fallback
     GLR = _try_import_glum()
